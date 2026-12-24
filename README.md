@@ -10,7 +10,7 @@ A Python + Selenium script to download check-in/check-out photos and activity ph
 
 ### Download
 
-Download the latest release from the [Releases page](https://github.com/cheokjiade/qoqolodownloader/releases/latest).
+Download the latest release from the [Releases page](https://github.com/cheokjiade/pcf-sparkletots-qoqolo-photo-downloader/releases/latest).
 
 Each release includes:
 - `downloader-windows.exe` — CLI version (Windows)
@@ -22,8 +22,8 @@ Each release includes:
 
 1. Download `qoqolodownloader-gui-windows.exe`
 2. Double-click to run
-3. Fill in your login email, password, and child name
-4. Select which months/year to download and what content (check-in/out, activities, or both)
+3. Fill in your [parent portal](https://pcfsparkletots.qoqolo.com/) login email, password, and child name
+4. Select which months/year to download and what content (check-in/out photos, class photos and videos, announcement files)
 5. Click **Start Download**
 6. Photos are saved to the output folder shown in the app
 
@@ -33,19 +33,18 @@ Each release includes:
 2. Open `config.properties` in a text editor and fill in:
    - `username` — your Qoqolo login email
    - `password` — your Qoqolo password
-   - `childname` — your child's name in CAPS, as shown in the child selector
+   - `childname` — your child's name, as shown on the portal. For more than one child, separate the names with commas
    - `signin_months_to_download` — comma-separated months (e.g. `1,2,3` for Jan–Mar)
-   - `signin_year_to_download` — the year to download
-   - `download_checkin` / `download_activities` — `yes` or `no`
+   - `signin_year_to_download` — the year to download (blank for the current year)
+   - `download_checkin` / `download_activities` / `download_attachments` — `yes` or `no`
 3. Run `downloader-windows.exe`
-4. Photos are saved to `{childname}/{year}/checkinout/` and `{childname}/{year}/activities/`
+4. Files are saved to `{childname}/{year}/` in `checkinout/`, `activities/` and `announcements/`
 
 ### Configuration tips
 
 | Setting | Default | Description |
 |---|---|---|
 | `default_sleep_time` | `3` | Seconds to wait between page actions. Increase if downloads fail due to slow loading. |
-| `activities_scroll_times` | `7` | How many times to scroll down the activities page. Increase to load older posts. |
 
 ### Platform Support
 
@@ -61,10 +60,11 @@ Each release includes:
 
 ### Known Limitations
 
-- Only downloads images, not videos
-- All images are assumed to be JPG
+- Videos shared as YouTube links are not downloaded. Links in class posts are listed in `activities/links.txt`
+- Downloading announcement files marks those announcements as read on the portal
+- Portfolio photos are not downloaded
 - If a child has a check-in but no check-out for a day, that day may be skipped (logged as an error)
-- XPath selectors used to navigate the website may break if Qoqolo changes their page structure
+- Downloads may break if Qoqolo changes their page structure
 
 ## Building from Source
 
@@ -77,8 +77,8 @@ Each release includes:
 ### Setup
 
 ```bash
-git clone https://github.com/cheokjiade/qoqolodownloader.git
-cd qoqolodownloader
+git clone https://github.com/cheokjiade/pcf-sparkletots-qoqolo-photo-downloader.git
+cd pcf-sparkletots-qoqolo-photo-downloader
 poetry install
 ```
 
@@ -94,6 +94,14 @@ Or for the GUI:
 ```bash
 cd qoqolodownloader
 poetry run python gui.py
+```
+
+### Run the tests
+
+Needs Google Chrome. No portal login is used.
+
+```bash
+poetry run python -m unittest discover tests
 ```
 
 ### Build executables

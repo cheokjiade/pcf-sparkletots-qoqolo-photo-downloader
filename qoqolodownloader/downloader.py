@@ -1,19 +1,23 @@
+import html
 import os
+import re
 import shutil
+import sys
 import time
 import logging
-import requests
-import traceback
 from datetime import datetime
+from urllib.parse import unquote, urlparse
+
+import requests
 from dateutil import parser
 from dateutil.parser import ParserError
 from selenium import webdriver
-from selenium.common import NoSuchElementException
-from selenium.webdriver.common.keys import Keys
+from selenium.common import ElementNotInteractableException, ElementClickInterceptedException
+from selenium.common import NoSuchElementException, TimeoutException
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
-from pathvalidate import sanitize_filepath
+from pathvalidate import sanitize_filename, sanitize_filepath
 from jproperties import Properties
 import piexif
 import piexif.helper
@@ -26,17 +30,16 @@ def load_config(config_path):
     configs = Properties()
     with open(config_path, 'rb') as config_file:
         configs.load(config_file)
-    return {key: configs.get(key).data for key in configs}
+    config = {key: configs.get(key).data for key in configs}
+    # a blank year means the current one
+    config["signin_year_to_download"] = config.get("signin_year_to_download") or str(datetime.now().year)
+    return config
 
 
 def save_config(config_path, config):
     """Write config dict back to a .properties file."""
     header = (
-        "#note: there is almost no error handling and the script will fail on almost every error.\n"
-        "#if your child is check in but not out, that month will fail\n"
-        "#will not download videos\n"
-        "#assumes all images are jpg, so far this is true for me\n"
-        "#depends on xpath to navigate through the website which can break easily\n"
+        "#depends on the layout of the portal's pages, which can change without notice\n"
         "\n"
     )
     props = Properties()
@@ -48,25 +51,33 @@ def save_config(config_path, config):
 
 
 def setup_directories(config, base_dir=None):
-    """Create output directories. Returns (checkinout_dir, activities_dir).
+    """Create output directories. Returns (checkinout_dir, activities_dir, announcements_dir).
     If base_dir is None, uses CWD (preserving CLI behavior)."""
-    childname = config["childname"]
-    year = config["signin_year_to_download"]
-    childname_dir = str(childname).replace(" ", "_").lower()
+    childname_dir = str(config["childname"]).replace(" ", "_").lower()
+    parent = os.path.join(base_dir or "", childname_dir, config["signin_year_to_download"])
+    dirs = tuple(os.path.join(parent, name) for name in ("checkinout", "activities", "announcements"))
+    for path in dirs:
+        os.makedirs(path, exist_ok=True)
+    return dirs
 
-    if base_dir:
-        full_checkinout_dir = os.path.join(base_dir, childname_dir, year, "checkinout")
-        full_activities_dir = os.path.join(base_dir, childname_dir, year, "activities")
-    else:
-        full_checkinout_dir = os.path.join(childname_dir, year, "checkinout")
-        full_activities_dir = os.path.join(childname_dir, year, "activities")
 
-    if not os.path.exists(full_checkinout_dir):
-        os.makedirs(full_checkinout_dir)
-    if not os.path.exists(full_activities_dir):
-        os.makedirs(full_activities_dir)
-
-    return full_checkinout_dir, full_activities_dir
+def find_chrome():
+    """Return the path of an installed Chrome/Chromium, or None."""
+    if sys.platform == "win32":
+        import winreg
+        for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+            try:
+                path = winreg.QueryValue(hive, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe")
+            except OSError:
+                continue
+            if os.path.exists(path):
+                return path
+        return None
+    if sys.platform == "darwin":
+        path = "/Applications/Google Chrome.app"
+        return path if os.path.exists(path) else None
+    names = ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "chrome")
+    return next(filter(None, map(shutil.which, names)), None)
 
 
 def create_driver():
@@ -83,43 +94,113 @@ def _sleep(config):
     time.sleep(int(config["default_sleep_time"]))
 
 
-def download_image(image_url, file_path, selenium_driver, exif_datetime=None, exif_comment=None, log_fn=None):
-    if log_fn is None:
-        log_fn = _default_log
-    headers = {
-        "User-Agent":
-            "Mozilla/5.0 (Windows NT 6.3; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/44.0.2403.157 Safari/537.36"
-    }
+def _session(driver):
     s = requests.session()
-    s.headers.update(headers)
-    for cookie in selenium_driver.get_cookies():
-        c = {cookie['name']: cookie['value']}
-        s.cookies.update(c)
-    response = s.get(image_url, stream=True)
+    s.headers["User-Agent"] = driver.execute_script("return navigator.userAgent")
+    for cookie in driver.get_cookies():
+        # keep the domain, so the login cookie is never sent to another site
+        s.cookies.set(cookie["name"], cookie["value"], domain=cookie["domain"], path=cookie["path"])
+    return s
 
-    if response.status_code == 200:
-        with open(file_path, 'wb') as out_file:
-            response.raw.decode_content = True
-            shutil.copyfileobj(response.raw, out_file)
 
-    if exif_datetime or exif_comment:
-        exif_dict = piexif.load(file_path)
-        if exif_datetime is not None:
-            new_date = exif_datetime.strftime("%Y:%m:%d %H:%M:%S")
+def _fetch(session, url, file_path):
+    """Save url to file_path and return the response headers. Raises if the portal sends an error or a web page instead of a file."""
+    part = file_path + ".part"
+    with session.get(url, stream=True, timeout=60) as response:
+        response.raise_for_status()
+        if response.headers.get("Content-Type", "").startswith("text/html"):
+            raise ValueError("the portal returned a web page instead of a file")
+        with open(part, "wb") as out_file:
+            for chunk in response.iter_content(1 << 16):
+                out_file.write(chunk)
+    os.replace(part, file_path)
+    return response.headers
+
+
+def _stamp(file_path, when, comment, log_fn):
+    """Put the date and comment in a photo's EXIF, and the date on the file itself."""
+    if file_path.lower().endswith((".jpg", ".jpeg")):
+        try:
+            exif_dict = piexif.load(file_path)
+            new_date = when.strftime("%Y:%m:%d %H:%M:%S")
             exif_dict['0th'][piexif.ImageIFD.DateTime] = new_date
             exif_dict['Exif'][piexif.ExifIFD.DateTimeOriginal] = new_date
             exif_dict['Exif'][piexif.ExifIFD.DateTimeDigitized] = new_date
-        if exif_comment is not None:
-            exif_dict['Exif'][piexif.ExifIFD.UserComment] = piexif.helper.UserComment.dump(exif_comment, 'unicode')
-            #exif_dict['0th'][piexif.ImageIFD.ImageDescription] = exif_comment
-        exif_bytes = piexif.dump(exif_dict)
-        piexif.remove(file_path)
-        piexif.insert(exif_bytes, file_path)
+            exif_dict['Exif'][piexif.ExifIFD.UserComment] = piexif.helper.UserComment.dump(comment, 'unicode')
+            piexif.insert(piexif.dump(exif_dict), file_path)
+        except Exception as e:
+            # the photo itself is fine, e.g. a PNG named .jpg or EXIF that piexif cannot rewrite
+            log_fn(f"Saved without photo date: {file_path} ({e})")
+    os.utime(file_path, (when.timestamp(),) * 2)
+
+
+def download_image(image_url, file_path, selenium_driver, exif_datetime, exif_comment, log_fn=None):
+    log_fn = log_fn or _default_log
+    _fetch(_session(selenium_driver), image_url, file_path)
+    _stamp(file_path, exif_datetime, exif_comment, log_fn)
     log_fn("Downloaded " + file_path)
 
 
+def match_child(names, wanted):
+    """Return the one name in names that is the wanted child. Raises ValueError unless exactly one fits."""
+    def words(name):
+        return re.findall(r"\w+", name.casefold())
+
+    names = list(dict.fromkeys(names))
+    matches = [n for n in names if words(n) == words(wanted)]
+    if not matches and words(wanted):
+        # the site may show more than was typed, e.g. a class after the name
+        matches = [n for n in names if set(words(wanted)) <= set(words(n))]
+    if len(matches) != 1:
+        problem = "matches more than one child" if matches else "was not found"
+        raise ValueError(f"Child name '{wanted}' {problem}, so nothing was downloaded. "
+                         f"Use one of these names: {', '.join(names) or '(no names found on the page)'}")
+    return matches[0]
+
+
+def child_menu(driver):
+    """Return [(name, element)] from the portal's child menu, or None if the account has no menu."""
+    try:
+        WebDriverWait(driver, 10).until(EC.presence_of_element_located((By.ID, "mychild-cnt")))
+    except TimeoutException:
+        return None
+    try:
+        # the page loads the children into the menu a moment after it opens
+        items = WebDriverWait(driver, 20).until(
+            lambda d: d.find_elements(By.XPATH, "//*[@id='mychild-cnt']//li[not(.//li)]"))
+    except TimeoutException:
+        raise ValueError("The portal's list of children did not load. Try again.") from None
+    # textContent, unlike .text, also works while the menu is collapsed
+    named = [(" ".join((i.get_attribute("textContent") or "").split()), i) for i in items]
+    return [(name, item) for name, item in named if name]
+
+
+def select_child(driver, wanted, log_fn):
+    """Select the child and confirm the portal switched, or raise rather than use the wrong child."""
+    menu = child_menu(driver)
+    if menu is None:
+        log_fn("No child menu on this account, assuming there is only one child.")
+        return
+    chosen = match_child([name for name, _ in menu], wanted)
+    item = next(i for name, i in menu if name == chosen)
+    target = next(iter(item.find_elements(By.XPATH, ".//a")), item)
+    try:
+        target.click()
+    except (ElementNotInteractableException, ElementClickInterceptedException):
+        driver.execute_script("arguments[0].click()", target)
+
+    # every page shows the selected child's name in the top bar
+    shown = "return [...document.querySelectorAll('a.dropdown-toggle')].map(a => a.textContent)"
+    try:
+        WebDriverWait(driver, 20).until(
+            lambda d: chosen in [" ".join(t.split()) for t in d.execute_script(shown)])
+    except TimeoutException:
+        raise ValueError(f"Could not confirm that the portal switched to {chosen}, so nothing was downloaded.") from None
+    log_fn(f"Selected child: {chosen}")
+
+
 def do_login(driver, config, log_fn=None):
-    """Navigate to login page, fill credentials, submit, select child if needed."""
+    """Navigate to login page, fill credentials, submit."""
     if log_fn is None:
         log_fn = _default_log
 
@@ -133,13 +214,8 @@ def do_login(driver, config, log_fn=None):
     login_password.submit()
     _sleep(config)
 
-    #to handle flow where there is more than 1 child in pcf
-    try:
-        child_selector = driver.find_element('id', 'mychild-cnt')
-        child_selector.find_element(By.XPATH, "//li[contains(text(),'" + config["childname"] + "')]").click()
-    except Exception as e:
-        log_fn("Child does not need to be selected")
-    _sleep(config)
+    if any(e.is_displayed() for e in driver.find_elements(By.NAME, 'password')):
+        raise ValueError("Login failed. Check the username and password.")
 
 
 def download_checkin_photos(driver, config, checkinout_dir, log_fn=None, progress_fn=None, cancel_event=None):
@@ -211,98 +287,214 @@ def download_checkin_photos(driver, config, checkinout_dir, log_fn=None, progres
     log_fn(f"Check-in/out download complete. {photos_downloaded} photos downloaded.")
 
 
-def download_activity_photos(driver, config, activities_dir, log_fn=None, progress_fn=None, cancel_event=None):
-    """Download all activity photos."""
-    if log_fn is None:
-        log_fn = _default_log
+# Runs in the logged-in page: fetches a portal page and pulls out what we need as plain data.
+_FETCH_JS = """
+const [url, extract, done] = arguments;
+fetch(url, {credentials: 'same-origin'}).then(async r => {
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  const doc = new DOMParser().parseFromString(await r.text(), 'text/html');
+  if (doc.querySelector('input[name=password]')) throw new Error('the portal logged out');
+  const text = e => e ? e.textContent.trim().replace(/\\s+/g, ' ') : '';
+  const abs = h => new URL(h, r.url).href;
+  done({ok: new Function('doc', 'text', 'abs', extract)(doc, text, abs)});
+}).catch(e => done({error: String(e)}));
+"""
+
+_POSTS_JS = """
+return [...doc.querySelectorAll('div.infinite-item.post')].map(p => {
+  const title = p.querySelector('.post-title');
+  const next = title && title.closest('p') && title.closest('p').nextElementSibling;
+  return {
+    id: p.dataset.rid, date: text(p.querySelector('p.text-muted')), title: text(title),
+    description: next && next.tagName === 'P' ? text(next) : '',
+    media: [...p.querySelectorAll('.whole-album a.bi-gallery-item')].map(a => abs(a.getAttribute('href'))),
+    links: [...new Set([...p.querySelectorAll('a[href^="http"]')]
+      .filter(a => !a.classList.contains('bi-gallery-item')).map(a => a.href))],
+  };
+});
+"""
+
+_ANNOUNCEMENTS_JS = """
+return [...doc.querySelectorAll('tr')].map(tr => [tr, tr.querySelector('a[href*="func=view&id="]')])
+  .filter(([, a]) => a)
+  .map(([tr, a]) => ({date: text(tr.querySelector('td')), title: text(a), url: abs(a.getAttribute('href'))}));
+"""
+
+_ATTACHMENTS_JS = """
+return [...new Set([...doc.querySelectorAll('a[href]')].map(a => a.getAttribute('href'))
+  .filter(h => /func=download_attachment/.test(h) || /\\.pdf(\\?|$)/i.test(h)).map(abs))];
+"""
+
+
+def _read(driver, url, extract):
+    driver.set_script_timeout(60)
+    result = driver.execute_async_script(_FETCH_JS, url, extract)
+    if "error" in result:
+        raise RuntimeError(f"Could not read a portal page: {result['error']}")
+    return result["ok"]
+
+
+def _short(title):
+    return sanitize_filename(title).strip().replace("  ", " ").replace(" ", "_")[:30].rstrip(". ") or "untitled"
+
+
+def full_size_url(url):
+    """Photo links point to a reduced copy (.tn.NAME.JPG.big.jpg); return the original's link (NAME.JPG)."""
+    return re.sub(r"/\.tn\.([^/]+)\.big\.jpg$", r"/\1", url)
+
+
+def download_activities(driver, config, activities_dir, log_fn=None, progress_fn=None, cancel_event=None):
+    """Download the photos and videos in the year's class posts, and list their links in links.txt."""
+    log_fn = log_fn or _default_log
+    year = int(config["signin_year_to_download"])
 
     driver.get(config["page_activities"])
     _sleep(config)
-    html = driver.find_element(By.TAG_NAME, 'html')
-    scroll_times = int(config["activities_scroll_times"])
-    log_fn(f"Scrolling down {scroll_times} times to load activities...")
-    for i in range(scroll_times):
-        if cancel_event and cancel_event.is_set():
-            return
-        html.send_keys(Keys.END)
-        time.sleep(1)
+    # each school year is a separate class; look in all of them and keep posts from the chosen year
+    hrefs = driver.execute_script("return [...document.querySelectorAll('a[href*=\"gid=\"]')].map(a => a.href)")
+    classes = list(dict.fromkeys(re.findall(r"[?&]gid=(\d+)", " ".join([driver.current_url, *hrefs]))))
+    posts = {}
+    for gid in classes:
+        page = 1
+        while not (cancel_event and cancel_event.is_set()):
+            found = _read(driver, f"{config['page_activities']}&func=get_wall_posts&gid={gid}&pg={page}&size=wide", _POSTS_JS)
+            new = [p for p in found if p["id"] not in posts]
+            if not new:
+                break
+            for p in new:
+                p["when"] = parser.parse(p["date"])
+                posts[p["id"]] = p
+            page += 1
+    posts = [p for p in posts.values() if p["when"].year == year]
+    log_fn(f"Found {len(posts)} class posts in {year}.")
 
-    activity_container = driver.find_element(By.XPATH, "//div[@class='infinite-panel posts-container top-lg clearfix']")
-    activity_posts = activity_container.find_elements(By.XPATH, config["xpath_activity_posts"])
-
-    posts_with_images = []
-    for activity_post in activity_posts:
-        post_images = activity_post.find_elements(By.XPATH, config["xpath_activity_post_images"])
-        if len(post_images) > 0:
-            posts_with_images.append((activity_post, post_images))
-
-    total_posts = len(posts_with_images)
-    log_fn(f"Found {total_posts} activity posts with images.")
-    photos_downloaded = 0
-
-    for post_idx, (activity_post, post_images) in enumerate(posts_with_images):
-        if cancel_event and cancel_event.is_set():
-            return
-
-        post_date = parser.parse(activity_post.find_element(By.XPATH, ".//p[@class='text-muted']").text)
-        post_title = activity_post.find_element(By.XPATH, ".//a[@class='view-album post-title']").text
-        sanitized_post_title = sanitize_filepath(post_title).strip().replace("  ", " ").replace(" ", "_")[:30]
-        post_description = activity_post.find_element(By.XPATH, ".//a[@class='view-album post-title']/following::p[1]").text
-        post_images[0].click()
-        _sleep(config)
-        #parse the album
-        album_slides = driver.find_element(By.XPATH, "//div[@class='slides']")
-        album_images = album_slides.find_elements(By.XPATH, ".//img[@class='slide-content']")
-        #handle case where the album has only 1 photo because it wont have the photo selector
-        if len(album_images) == 1:
-            count = 0
-            for album_image in album_images:
-                photo_src = album_image.get_attribute("src")
-                download_image(photo_src, os.path.join(activities_dir, post_date.strftime("%Y-%m-%d_%H%M%S") + "_" + sanitized_post_title + "_" + f'{count+1:03}' + ".jpg"), driver, post_date, post_title + ": " + post_description, log_fn)
-                count = count + 1
-                photos_downloaded += 1
-        #if more then 1 photo in album, need to click all the items of the carousel because the photos lazy load
-        elif len(album_images) > 1:
-            album_images = album_slides.find_elements(By.XPATH, ".//div[@class='slide ' and @data-index]")
-            album_images_indicator = driver.find_elements(By.XPATH, "//li[@data-index]")
-            count = 0
-            for indicator in album_images_indicator:
-                album_image = driver.find_elements(By.XPATH, "//div[@class='slide ' and @data-index='" + str(count) + "']/img")
-                if len(album_image) == 1:
-                    photo_src = album_image[0].get_attribute("src")
-                    download_image(photo_src, os.path.join(activities_dir, post_date.strftime("%Y-%m-%d_%H%M%S") + "_" + sanitized_post_title + "_" + f'{count+1:03}' + ".jpg"), driver, post_date, post_title + ": " + post_description, log_fn)
-                    photos_downloaded += 1
-                count = count + 1
-                if count < len(album_images_indicator):
-                    driver.find_element(By.XPATH, "//li[@data-index='" + str(count) + "']").click()
-                    time.sleep(1)
-        #close the photo carousel
-        driver.find_element(By.XPATH, config["xpath_photo_carousel_close"]).click()
-        _sleep(config)
-
+    session = _session(driver)
+    used, links, saved, failed = set(), [], 0, 0
+    for i, p in enumerate(posts):
+        base = p["when"].strftime("%Y-%m-%d_%H%M%S") + "_" + _short(p["title"])
+        if base in used:
+            base += "_" + p["id"]
+        used.add(base)
+        links += [f"{p['when']:%Y-%m-%d}\t{p['title']}\t{link}" for link in p["links"]]
+        for n, url in enumerate(p["media"], 1):
+            if cancel_event and cancel_event.is_set():
+                return
+            # the original first, then the reduced copy if there is no original
+            for candidate in dict.fromkeys((full_size_url(url), url)):
+                ext = os.path.splitext(urlparse(candidate).path)[1].lower()
+                ext = ext if re.fullmatch(r"\.\w{1,5}", ext) else ".jpg"
+                path = os.path.join(activities_dir, f"{base}_{n:03}{ext}")
+                try:
+                    _fetch(session, candidate, path)
+                except Exception as e:
+                    error = e
+                    continue
+                _stamp(path, p["when"], f"{p['title']}: {p['description']}", log_fn)
+                log_fn("Downloaded " + path)
+                saved += 1
+                break
+            else:
+                failed += 1
+                log_fn(f"Failed: item {n} of '{p['title']}' ({p['date']}): {error}")
         if progress_fn:
-            progress_fn(post_idx + 1, total_posts)
+            progress_fn(i + 1, len(posts))
 
-    log_fn(f"Activities download complete. {photos_downloaded} photos downloaded.")
+    if links:
+        path = os.path.join(activities_dir, "links.txt")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("\n".join(links) + "\n")
+        log_fn(f"Saved {len(links)} links from posts (e.g. YouTube) to {path}")
+    log_fn(f"Activities complete. {saved} photos and videos downloaded, {failed} failed.")
+
+
+def _attachment_name(response_headers, url, number):
+    # quoted names may contain ";", as in "Tom &amp; Notes.pdf"
+    match = re.search(r'filename=(?:"([^"]+)"|([^;]+))', response_headers.get("Content-Disposition", ""))
+    name = (match[1] or match[2]) if match else unquote(os.path.basename(urlparse(url).path))
+    try:
+        name = name.encode("latin-1").decode("utf-8")  # headers arrive as latin-1
+    except UnicodeError:
+        pass
+    return sanitize_filename(html.unescape(name))[-120:] or f"attachment_{number}"
+
+
+def download_attachments(driver, config, announcements_dir, log_fn=None, progress_fn=None, cancel_event=None):
+    """Download files attached to the year's announcements. Opening them marks them as read on the portal."""
+    log_fn = log_fn or _default_log
+    year = int(config["signin_year_to_download"])
+    page = config.get("page_announcements") or config["page_activities"].replace("/classspace", "/announce")
+    driver.get(page)
+    _sleep(config)
+    items = [(parser.parse(a["date"], dayfirst=True), a) for a in _read(driver, page, _ANNOUNCEMENTS_JS)]
+    items = [(when, a) for when, a in items if when.year == year]
+    log_fn(f"Found {len(items)} announcements in {year}.")
+
+    host = urlparse(config["page_login"]).netloc
+    session = _session(driver)
+    saved = failed = 0
+    for i, (when, a) in enumerate(items):
+        for n, url in enumerate(_read(driver, a["url"], _ATTACHMENTS_JS), 1):
+            if cancel_event and cancel_event.is_set():
+                return
+            if urlparse(url).netloc != host:
+                continue
+            url = url.replace("http://", urlparse(config["page_login"]).scheme + "://", 1)
+            part = os.path.join(announcements_dir, "download.tmp")
+            try:
+                name = _attachment_name(_fetch(session, url, part), url, n)
+                path = os.path.join(announcements_dir, f"{when:%Y-%m-%d}_{_short(a['title'])}_{n}_{name}")
+                os.replace(part, path)
+                os.utime(path, (when.timestamp(),) * 2)
+                log_fn("Downloaded " + path)
+                saved += 1
+            except Exception as e:
+                failed += 1
+                log_fn(f"Failed: attachment {n} of '{a['title']}': {e}")
+        if progress_fn:
+            progress_fn(i + 1, len(items))
+    log_fn(f"Announcements complete. {saved} attachments downloaded, {failed} failed.")
+
+
+def run_downloads(driver, config, base_dir=None, log_fn=None, progress_fn=None, cancel_event=None):
+    """Log in, then download everything chosen for each child in childname (comma-separated)."""
+    log_fn = log_fn or _default_log
+    children = [c.strip() for c in config["childname"].split(",") if c.strip()]
+    steps = (
+        ("download_checkin", "Check-in", 0, download_checkin_photos),
+        ("download_activities", "Activities", 1, download_activities),
+        ("download_attachments", "Announcements", 2, download_attachments),
+    )
+    do_login(driver, config, log_fn)
+    menu = child_menu(driver)
+    if menu is None and len(children) > 1:
+        raise ValueError("This account shows only one child. Enter one name.")
+    for child in children if menu else []:
+        match_child([name for name, _ in menu], child)  # catch a wrong name before downloading anything
+
+    for i, child in enumerate(children):
+        if cancel_event and cancel_event.is_set():
+            return
+        if i:
+            driver.execute_script("document.getElementById('backtoparent').click()")
+        log_fn(f"=== {child} ===")
+        select_child(driver, child, log_fn)
+        child_config = {**config, "childname": child}
+        dirs = setup_directories(child_config, base_dir)
+        for key, label, d, step in steps:
+            if config.get(key, "no") == "yes" and not (cancel_event and cancel_event.is_set()):
+                log_fn(f"--- {label} ---")
+                report = progress_fn and (lambda c, t, label=label: progress_fn(c, t, f"[{label}]"))
+                step(driver, child_config, dirs[d], log_fn, report, cancel_event)
 
 
 def run_cli():
-    """Full CLI workflow - preserves the original script behavior."""
-    config = load_config('config.properties')
-
-    checkinout_dir, activities_dir = setup_directories(config)
-
+    """Full CLI workflow."""
     driver = create_driver()
-    do_login(driver, config)
-
-    if config.get("download_checkin", "no") == "yes":
-        download_checkin_photos(driver, config, checkinout_dir)
-
-    if config.get("download_activities", "no") == "yes":
-        download_activity_photos(driver, config, activities_dir)
-
-    #driver.quit()
-    os.system('pause')
+    try:
+        run_downloads(driver, load_config('config.properties'))
+    finally:
+        driver.quit()
+        os.system('pause')
 
 
 if __name__ == "__main__":
